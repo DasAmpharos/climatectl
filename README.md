@@ -195,11 +195,13 @@ Once plans are applied, add a `trial` to planner.yaml (see planner.example.yaml)
 and hold days (fixed setpoints) alternate, so both see the same weeks of weather.
 `climatectl scorecard` then lists every trial day per level: its arm, outdoor temperature,
 furnace and AC minutes, how long the reading was really outside the band, and the low. It
-fits furnace minutes to the weather (degree-days, with the base temperature fitted) on the
-days at the hold setpoints, and compares the arms through that fit: the saving a day, with a
-95% interval. Before the trial it says the smallest saving the trial could detect, and it
-checks the simulator's predictions against days that really held. Days are saved in
-`scorecard_day` for dashboards.
+fits furnace minutes to the weather (degree-days, with the base temperature fitted, and the
+day before's degree-days too, since a house's mass lags the weather) on the days at the hold
+setpoints, and compares the arms through that fit: the saving a day, with a 95% interval.
+With two or more levels in the trial it also compares them together, since heat moves between
+floors and one level's saving can be another's cost. Before the trial it says the smallest
+saving the trial could detect, and it checks the simulator's predictions against days that
+really held. Days are saved in `scorecard_day` for dashboards.
 
 `climatectl apply` runs the trial: it writes the plan's changes at their times on planned days,
 and the hold setpoints when a hold day starts. It applies the first plan from the config's

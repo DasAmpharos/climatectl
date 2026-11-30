@@ -7,12 +7,19 @@ than the trial's tolerance, since thermostats cycle around a setpoint), the lowe
 how long a baseline or hold day spent away from the hold setpoints.
 
 Weather is the main noise, so energy is compared through a fit made on the days at the hold
-setpoints (baseline and hold days): furnace minutes = slope * degree-days + intercept, with the
-degree-day base temperature chosen to fit best. Each day's residual is what it used against
-what that fit expects for its weather. The saving is the mean residual of the hold days minus
+setpoints (baseline and hold days): furnace minutes = slope * degree-days + lag * the day
+before's degree-days + intercept, with the degree-day base temperature chosen to fit best. The
+day before counts because a house's mass lags the weather: a day warmer than the one before
+still pays for the cold soaked into the walls, and a colder one coasts on stored heat. The lag
+term is dropped if it fits as negative. Each day's residual is what it used against what that
+fit expects for its weather. The saving is the mean residual of the hold days minus
 that of the planned days, which share the same weeks of weather because the arms alternate, and
 its 95% interval comes from the spread of both. Before the trial, the fit's spread gives the
 smallest saving the trial could detect.
+
+With more than one level in the trial, the levels are also compared together, on the days all
+of them were on the same arm: heat moves between floors (a set-back bedroom draws on the room
+below it), so one level's saving can be another's cost, and the sum is the fairer measure.
 
 The simulator's accuracy is checked too: each stored plan's "hold the setpoints" baseline
 predicts the next 24 hours' furnace minutes, which can be compared with what happened while the
@@ -80,6 +87,7 @@ class Day:
     low_c: float | None
     off_hold_min: float
     notes: list[str] = field(default_factory=list)
+    before_c: list[float] = field(default_factory=list)  # outdoor, the 24 hours before start
     degree_days_c: float | None = None
     expected_min: float | None = None
 
@@ -100,10 +108,19 @@ class Fit:
     r2: float
     sd: float  # residual standard deviation, minutes a day
     n: int
+    lag: float = 0.0  # minutes per °C-day of the day before
 
-    def expect(self, hourly_c: list[float]) -> tuple[float, float]:
+    def expect(self, hourly_c: list[float], before_c: list[float]) -> tuple[float, float]:
         dd = degree_days(hourly_c, self.base_c)
-        return dd, max(0.0, self.intercept + self.slope * dd)
+        return dd, max(
+            0.0, self.intercept + self.slope * dd + self.lag * _before(self, dd, before_c)
+        )
+
+
+def _before(fit: Fit | float, dd: float, before_c: list[float]) -> float:
+    """The day before's degree-days, or today's if its weather is missing."""
+    base = fit.base_c if isinstance(fit, Fit) else fit
+    return degree_days(before_c, base) if len(before_c) >= MIN_WEATHER_HOURS else dd
 
 
 @dataclass
@@ -114,6 +131,17 @@ class Effect:
     interval_min: float | None  # ± for 95%
     saved_pct: float | None
     interval_pct: float | None
+
+
+@dataclass
+class Combined:
+    """The trial's levels together, on the days all of them were used and on the same arm."""
+
+    levels: list[str]
+    days: list[tuple[date, str, float, float]]  # (day, arm, expected, furnace minutes), summed
+    effect: Effect | None
+    sd: float | None  # the spread of the summed residuals on hold and baseline days
+    detectable_min: float | None
 
 
 @dataclass
@@ -167,7 +195,7 @@ def build(conn: sqlite3.Connection, cfg: Config, zone: ZoneInfo, now: datetime) 
         fit = _fit([d for d in days if d.used and d.arm in ("baseline", "hold")])
         for d in days:
             if fit and len(d.hourly_c) >= MIN_WEATHER_HOURS:
-                d.degree_days_c, d.expected_min = fit.expect(d.hourly_c)
+                d.degree_days_c, d.expected_min = fit.expect(d.hourly_c, d.before_c)
         heating = [d.expected_min for d in days
                    if d.used and (d.expected_min or 0) >= HEATING_DAY_MIN]  # fmt: skip
         cards.append(LevelCard(
@@ -176,6 +204,28 @@ def build(conn: sqlite3.Connection, cfg: Config, zone: ZoneInfo, now: datetime) 
             _simulator(conn, level.key, device, trial, zone, now),
         ))  # fmt: skip
     return cards
+
+
+def combine(cards: list[LevelCard], trial: Trial) -> Combined | None:
+    """The trial's levels summed day by day, if there are two or more with a fit."""
+    cards = [c for c in cards if c.level in trial.levels and c.fit]
+    if len(cards) < 2:
+        return None
+    by_day = [{d.day: d for d in c.days} for c in cards]
+    days = []
+    for day in sorted(set.intersection(*(set(b) for b in by_day))):
+        each = [b[day] for b in by_day]
+        arms = {d.arm for d in each}
+        if len(arms) == 1 and all(d.used and d.expected_min is not None for d in each):
+            days.append((day, arms.pop(), sum(d.expected_min for d in each),
+                         sum(d.heating_min for d in each)))  # fmt: skip
+    at_hold = [h - x for _, arm, x, h in days if arm in ("baseline", "hold")]
+    sd = stdev(at_hold) if len(at_hold) >= MIN_FIT_DAYS else None
+    first = max(trial.levels[c.level] for c in cards)
+    return Combined(
+        [c.level for c in cards], days, _compare([(arm, h, x) for _, arm, x, h in days]), sd,
+        _detectable_sd(sd, trial, first),
+    )  # fmt: skip
 
 
 def _hourly_weather(conn) -> dict[datetime, float]:
@@ -220,6 +270,7 @@ def _steps(conn, sql, device, start, end):
 
 def _day(conn, cfg, trial, level, device, day, start, end, weather, zone) -> Day:
     hourly = [weather[h] for h in _hours(start, end) if h in weather]
+    before = [weather[h] for h in _hours(start - timedelta(days=1), start) if h in weather]
     readings = _steps(conn, "SELECT at, temp_c FROM indoor_reading WHERE device_id = ? AND {where}",
                       device, start, end)  # fmt: skip
     setpoints = _steps(conn, "SELECT at, heat_c, cool_c FROM setpoint WHERE device_id = ?"
@@ -251,6 +302,7 @@ def _day(conn, cfg, trial, level, device, day, start, end, weather, zone) -> Day
             _minutes_between(conn, device, "heating", start, end),
             _minutes_between(conn, device, "cooling", start, end),
             outside, low, off_hold)  # fmt: skip
+    d.before_c = before
     if not seen:
         d.notes.append("no readings")
     if len(hourly) < MIN_WEATHER_HOURS:
@@ -299,23 +351,55 @@ def _fit(days: list[Day]) -> Fit | None:
     if len(days) < MIN_FIT_DAYS:
         return None
     y = [d.heating_min for d in days]
+    my = fmean(y)
+    sst = sum((b - my) ** 2 for b in y) or 1e-9
     best = None
     for base in BASES_C:
         x = [degree_days(d.hourly_c, base) for d in days]
-        mx, my = fmean(x), fmean(y)
-        sxx = sum((a - mx) ** 2 for a in x)
-        if sxx < 1e-9:
+        z = [_before(base, a, d.before_c) for a, d in zip(x, days, strict=True)]
+        line = _two(x, z, y) or _one(x, y)
+        if line is None:
             continue
-        slope = sum((a - mx) * (b - my) for a, b in zip(x, y, strict=True)) / sxx
-        intercept = my - slope * mx
-        sse = sum((b - (intercept + slope * a)) ** 2 for a, b in zip(x, y, strict=True))
-        sst = sum((b - my) ** 2 for b in y) or 1e-9
+        slope, lag, intercept = line
+        sse = sum((b - (intercept + slope * a + lag * c)) ** 2
+                  for a, c, b in zip(x, z, y, strict=True))  # fmt: skip
         if best is None or sse < best[0]:
-            best = (sse, base, slope, intercept, 1 - sse / sst)
+            best = (sse, base, slope, lag, intercept)
     if best is None:
         return None
-    sse, base, slope, intercept, r2 = best
-    return Fit(base, slope, intercept, r2, math.sqrt(sse / max(1, len(days) - 2)), len(days))
+    sse, base, slope, lag, intercept = best
+    params = 3 if lag else 2
+    return Fit(base, slope, intercept, 1 - sse / sst,
+               math.sqrt(sse / max(1, len(days) - params)), len(days), lag)  # fmt: skip
+
+
+def _one(x, y) -> tuple[float, float, float] | None:
+    """(slope, 0, intercept) of y on x, by least squares."""
+    mx, my = fmean(x), fmean(y)
+    sxx = sum((a - mx) ** 2 for a in x)
+    if sxx < 1e-9:
+        return None
+    slope = sum((a - mx) * (b - my) for a, b in zip(x, y, strict=True)) / sxx
+    return slope, 0.0, my - slope * mx
+
+
+def _two(x, z, y) -> tuple[float, float, float] | None:
+    """(slope, lag, intercept) of y on today's (x) and the day before's (z) degree-days, by
+    least squares; None if the two can't be told apart or the day before fits as negative."""
+    mx, mz, my = fmean(x), fmean(z), fmean(y)
+    sxx = sum((a - mx) ** 2 for a in x)
+    szz = sum((c - mz) ** 2 for c in z)
+    sxz = sum((a - mx) * (c - mz) for a, c in zip(x, z, strict=True))
+    sxy = sum((a - mx) * (b - my) for a, b in zip(x, y, strict=True))
+    szy = sum((c - mz) * (b - my) for c, b in zip(z, y, strict=True))
+    det = sxx * szz - sxz**2
+    if sxx < 1e-9 or szz < 1e-9 or det < 1e-6 * sxx * szz:
+        return None
+    slope = (sxy * szz - szy * sxz) / det
+    lag = (szy * sxx - sxy * sxz) / det
+    if lag <= 0:
+        return None
+    return slope, lag, my - slope * mx - lag * mz
 
 
 def _t95(df: int) -> float:
@@ -326,9 +410,14 @@ def _t95(df: int) -> float:
 def _effect(days: list[Day], fit: Fit | None) -> Effect | None:
     if fit is None:
         return None
-    trial = [d for d in days if d.used and d.expected_min is not None]
-    planned = [d.heating_min - d.expected_min for d in trial if d.arm == "planned"]
-    hold = [d.heating_min - d.expected_min for d in trial if d.arm == "hold"]
+    return _compare([(d.arm, d.heating_min, d.expected_min) for d in days
+                     if d.used and d.expected_min is not None])  # fmt: skip
+
+
+def _compare(days: list[tuple[str, float, float]]) -> Effect | None:
+    """The saving from (arm, furnace minutes, expected minutes) days."""
+    planned = [h - x for arm, h, x in days if arm == "planned"]
+    hold = [h - x for arm, h, x in days if arm == "hold"]
     if not planned or not hold:
         return None
     saved = fmean(hold) - fmean(planned)
@@ -336,7 +425,7 @@ def _effect(days: list[Day], fit: Fit | None) -> Effect | None:
     if len(planned) >= 2 and len(hold) >= 2:
         se = math.sqrt(stdev(planned) ** 2 / len(planned) + stdev(hold) ** 2 / len(hold))
         interval = _t95(len(planned) + len(hold) - 2) * se
-    expected = fmean(d.expected_min for d in trial if d.arm == "planned")  # the % is of these
+    expected = fmean(x for arm, _, x in days if arm == "planned")  # the % is of these
     pct = 100 * saved / expected if expected > 0 else None
     ipct = 100 * interval / expected if interval is not None and expected > 0 else None
     return Effect(len(planned), len(hold), saved, interval, pct, ipct)
@@ -348,11 +437,17 @@ def _detectable(fit, trial: Trial, level: str) -> float | None:
     first = trial.levels.get(level)
     if fit is None or first is None:
         return None
+    return _detectable_sd(fit.sd, trial, first)
+
+
+def _detectable_sd(sd: float | None, trial: Trial, first: date) -> float | None:
+    if sd is None:
+        return None
     n = (trial.end - first).days + 1 - sum(1 for d in trial.skip if first <= d <= trial.end)
     n_planned, n_hold = (n + 1) // 2, n // 2
     if n_planned < 1 or n_hold < 1:
         return None
-    return 2.8 * fit.sd * math.sqrt(1 / n_planned + 1 / n_hold)
+    return 2.8 * sd * math.sqrt(1 / n_planned + 1 / n_hold)
 
 
 def _simulator(conn, level_key, device, trial, zone, now):
@@ -441,11 +536,12 @@ def render(cards: list[LevelCard], cfg: Config, zone: ZoneInfo) -> str:
         if f is None:
             lines.append(f"  weather fit: needs {MIN_FIT_DAYS} usable days at the hold setpoints")
         else:
-            per = f.slope if unit == "C" else f.slope * 5 / 9
+            scale = 1 if unit == "C" else 5 / 9
+            lag = f" and {f.lag * scale:.1f} per degree-day the day before" if f.lag else ""
             lines.append(
-                f"  weather fit ({f.n} days at the hold setpoints): {per:.1f} furnace min per"
-                f" degree-day below {from_c(f.base_c, unit):.0f}{unit}, plus {f.intercept:.0f};"
-                f" R² {f.r2:.2f}, ±{f.sd:.0f} min a day"
+                f"  weather fit ({f.n} days at the hold setpoints): {f.slope * scale:.1f} furnace"
+                f" min per degree-day below {from_c(f.base_c, unit):.0f}{unit}{lag},"
+                f" plus {f.intercept:.0f}; R² {f.r2:.2f}, ±{f.sd:.0f} min a day"
             )
         e = card.effect
         if e is None and card.detectable_min is not None:
@@ -457,21 +553,7 @@ def render(cards: list[LevelCard], cfg: Config, zone: ZoneInfo) -> str:
             lines.append(f"  the trial can detect a saving of about {card.detectable_min:.0f}"
                          f" min a day or more{share}")  # fmt: skip
         elif e is not None:
-            ival = "" if e.interval_min is None else f" ± {e.interval_min:.0f}"
-            pct = ""
-            if e.saved_pct is not None:
-                pi = f" ± {e.interval_pct:.0f}%" if e.interval_pct is not None else ""
-                pct = f" ({e.saved_pct:.0f}%{pi})"
-            if e.interval_min is None:
-                verdict = ", too few days for an interval"
-            elif e.saved_min - e.interval_min > 0:
-                verdict = ", 95%: a real saving"
-            elif e.saved_min + e.interval_min < 0:
-                verdict = ", 95%: the plans used more"
-            else:
-                verdict = ", 95%: not distinguishable from no change yet"
-            lines.append(f"  planned vs hold ({e.planned} vs {e.hold} days): saves "
-                         f"{e.saved_min:.0f} min a day{ival}{pct}{verdict}")  # fmt: skip
+            lines.append(_effect_line(e))
         planned = [d for d in card.days if d.used and d.arm == "planned"]
         if planned:
             worst = min((d.low_c for d in planned if d.low_c is not None), default=None)
@@ -485,10 +567,42 @@ def render(cards: list[LevelCard], cfg: Config, zone: ZoneInfo) -> str:
             if ratios:
                 lines.append(f"  simulator vs actual furnace minutes: {100 * fmean(ratios):.0f}%"
                              f" on average over {len(ratios)} runs ({pairs})")  # fmt: skip
+    both = combine(cards, trial)
+    if both is not None:
+        lines += ["", f"All levels together ({' + '.join(both.levels)}, the days all were on the"
+                      " same arm)"]  # fmt: skip
+        if both.effect is not None:
+            lines.append(_effect_line(both.effect))
+        elif both.detectable_min is not None:
+            lines.append(f"  the trial can detect a saving of about {both.detectable_min:.0f}"
+                         " min a day or more")  # fmt: skip
+        if both.sd is not None:
+            lines.append(f"  day-to-day spread at the hold setpoints: ±{both.sd:.0f} min a day")
     return "\n".join(lines)
 
 
-def to_json(cards: list[LevelCard]) -> list[dict]:
+def _effect_line(e: Effect) -> str:
+    ival = "" if e.interval_min is None else f" ± {e.interval_min:.0f}"
+    pct = ""
+    if e.saved_pct is not None:
+        pi = f" ± {e.interval_pct:.0f}%" if e.interval_pct is not None else ""
+        pct = f" ({e.saved_pct:.0f}%{pi})"
+    if e.interval_min is None:
+        verdict = ", too few days for an interval"
+    elif e.saved_min - e.interval_min > 0:
+        verdict = ", 95%: a real saving"
+    elif e.saved_min + e.interval_min < 0:
+        verdict = ", 95%: the plans used more"
+    else:
+        verdict = ", 95%: not distinguishable from no change yet"
+    return (f"  planned vs hold ({e.planned} vs {e.hold} days): saves "
+            f"{e.saved_min:.0f} min a day{ival}{pct}{verdict}")  # fmt: skip
+
+
+def to_json(cards: list[LevelCard], combined: Combined | None = None) -> list[dict]:
+    """One entry per level, then, with `combined`, one for all levels together, marked
+    "combined": true (it has no fit and its days are sums)."""
+
     def day(d: Day) -> dict:
         return {"day": d.day.isoformat(), "arm": d.arm, "outdoor_c": d.outdoor_c,
                 "degree_days_c": d.degree_days_c, "expected_min": d.expected_min,
@@ -496,7 +610,7 @@ def to_json(cards: list[LevelCard]) -> list[dict]:
                 "outside_min": d.outside_min, "low_c": d.low_c, "used": d.used,
                 "notes": d.notes}  # fmt: skip
 
-    return [{
+    out = [{
         "level": c.level,
         "days": [day(d) for d in c.days],
         "fit": c.fit and vars(c.fit),
@@ -506,3 +620,12 @@ def to_json(cards: list[LevelCard]) -> list[dict]:
         "simulator": [{"from": _iso(s), "predicted_min": p, "actual_min": a}
                       for s, p, a in c.simulator],
     } for c in cards]  # fmt: skip
+    if combined is not None:
+        out.append({
+            "level": "all levels", "combined": True, "levels": combined.levels, "fit": None,
+            "days": [{"day": d.isoformat(), "arm": arm, "expected_min": x, "heating_min": h}
+                     for d, arm, x, h in combined.days],
+            "effect": combined.effect and vars(combined.effect),
+            "sd": combined.sd, "detectable_min": combined.detectable_min,
+        })  # fmt: skip
+    return out

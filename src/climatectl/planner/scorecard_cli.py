@@ -31,7 +31,7 @@ def main(argv: list[str] | None = None) -> None:
     cards = scorecard.build(conn, cfg, zone, datetime.now(UTC))
     scorecard.save(conn, cards)
     if args.json:
-        print(json.dumps(scorecard.to_json(cards), indent=1))
+        print(json.dumps(scorecard.to_json(cards, scorecard.combine(cards, cfg.trial)), indent=1))
     else:
         print(scorecard.render(cards, cfg, zone))
 

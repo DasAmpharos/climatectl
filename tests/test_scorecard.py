@@ -67,17 +67,32 @@ def test_bad_trials_are_refused(trial, message):
 BASE_C, SLOPE = 12.0, 20.0
 
 
-def furnace_for(temp_c: float, planned: bool) -> float:
-    need = SLOPE * max(0.0, BASE_C - temp_c)
-    return need * (0.85 if planned else 1.0)
+def furnace_for(
+    temp_c: float, planned: bool, slope=SLOPE, lag=0.0, before_c=None, planned_share=0.85
+) -> float:
+    need = slope * max(0.0, BASE_C - temp_c)
+    need += lag * max(0.0, BASE_C - (temp_c if before_c is None else before_c))
+    return need * (planned_share if planned else 1.0)
 
 
-def house(conn, cfg, days: dict[str, float], off_hold: str | None = None, gap: str | None = None):
-    """Days by start date -> outdoor °C. Wobbles the minutes a little so the spread isn't 0."""
+def house(
+    conn,
+    cfg,
+    days: dict[str, float],
+    off_hold: str | None = None,
+    gap: str | None = None,
+    level="Upstairs",
+    device="up",
+    weather=True,
+    **furnace,
+):
+    """Days by start date -> outdoor °C. Wobbles the minutes a little so the spread isn't 0.
+    `furnace` goes to furnace_for (a slope, a lag on the day before, the planned share)."""
     t = cfg.trial
+    before = None
     for i, (day, temp) in enumerate(days.items()):
         start = datetime.combine(D(day), t.day_starts, tzinfo=ZONE)
-        for h in range(24):
+        for h in range(24 if weather else 0):
             at = start + timedelta(hours=h)
             if day == gap and 3 <= h < 12:
                 # The logger was down; only the forecast has these hours.
@@ -89,12 +104,15 @@ def house(conn, cfg, days: dict[str, float], off_hold: str | None = None, gap: s
             outdoor(conn, at, temp)
         for h in (0, 12):  # snapshots: readings, the name and the setpoints
             heat = 68.0 if day == off_hold else 64.0
-            snapshot(conn, start + timedelta(hours=h), 19.0, heat_c=config.to_c(heat, "F"))
-        minutes = furnace_for(temp, t.arm("Upstairs", D(day)) == "planned") + (i % 3 - 1) * 2
+            snapshot(conn, start + timedelta(hours=h), 19.0, device=device, name=level,
+                     heat_c=config.to_c(heat, "F"))  # fmt: skip
+        planned = t.arm(level, D(day)) == "planned"
+        minutes = furnace_for(temp, planned, before_c=before, **furnace) + (i % 3 - 1) * 2
+        before = temp
         if minutes > 0:
             run = start + timedelta(hours=6)
-            event(conn, run, hvac="heating")
-            event(conn, run + timedelta(minutes=minutes), hvac="idle")
+            event(conn, run, device=device, hvac="heating")
+            event(conn, run + timedelta(minutes=minutes), device=device, hvac="idle")
     conn.commit()
 
 
@@ -118,14 +136,74 @@ def test_the_fit_finds_the_weather_response_and_the_saving(conn):
     house(conn, cfg, all_days())
     (card,) = scorecard.build(conn, cfg, ZONE, datetime(2026, 11, 22, 12, tzinfo=UTC))
     assert len(card.days) == 20
-    assert card.fit.base_c == pytest.approx(BASE_C, abs=0.6)
+    # Every day is colder than any base from about 9.5 °C, so the base isn't pinned down (any
+    # of those fits the same); the slope is, and a house with no lag gets next to none.
+    assert card.fit.base_c >= 9.5 and card.fit.lag < 0.5
     assert card.fit.slope == pytest.approx(SLOPE, rel=0.1) and card.fit.r2 > 0.98
+    for d in card.days:
+        need = furnace_for(d.outdoor_c, d.arm == "planned", planned_share=1.0)
+        assert d.expected_min == pytest.approx(need, abs=3)
     e = card.effect
     assert (e.planned, e.hold) == (5, 5)
     assert e.saved_pct == pytest.approx(15, abs=3)
     assert e.saved_min - e.interval_min > 0  # detected
     text = scorecard.render([card], cfg, ZONE)
     assert "planned vs hold (5 vs 5 days)" in text and ": a real saving" in text
+
+
+def test_the_fit_counts_the_day_before_when_the_house_lags_the_weather(conn):
+    # Half as much again for the day before's cold: a fit on today alone would blur it.
+    cfg = trial_cfg()
+    house(conn, cfg, all_days(), lag=10.0)
+    (card,) = scorecard.build(conn, cfg, ZONE, datetime(2026, 11, 22, 12, tzinfo=UTC))
+    f = card.fit
+    assert f.slope == pytest.approx(SLOPE, rel=0.1) and f.lag == pytest.approx(10, rel=0.15)
+    assert f.sd < 4 and card.effect.saved_pct == pytest.approx(15, abs=3)
+    assert "and 5.6 per degree-day the day before" in scorecard.render([card], cfg, ZONE)
+
+
+def test_a_day_before_that_fits_as_negative_is_left_out(conn):
+    cfg = trial_cfg()
+    house(conn, cfg, all_days(), lag=-6.0)
+    (card,) = scorecard.build(conn, cfg, ZONE, datetime(2026, 11, 22, 12, tzinfo=UTC))
+    assert card.fit.lag == 0
+    assert "day before" not in scorecard.render([card], cfg, ZONE)
+
+
+def test_the_levels_are_also_compared_together(conn):
+    # Upstairs saves 15% of 20 min per °C-day; downstairs uses 20% more of 10: together the
+    # plans save 1 of 30 min per °C-day, about 3%.
+    raw = {
+        "unit": "F",
+        "levels": {lv: {"bands": [{"name": "day", "heat": 64, "cool": 72}]}
+                   for lv in ("Upstairs", "Downstairs")},
+        "trial": {"start": "2026-11-11", "end": "2026-11-20", "hold": {"heat": 64, "cool": 72},
+                  "levels": {"Upstairs": "2026-11-11", "Downstairs": "2026-11-11"},
+                  "baseline_from": "2026-11-01"},
+    }  # fmt: skip
+    cfg = config.parse(raw, Path("."))
+    days = all_days()
+    house(conn, cfg, days)
+    house(conn, cfg, days, level="Downstairs", device="dn", weather=False, slope=10.0,
+          planned_share=1.2)  # fmt: skip
+    cards = scorecard.build(conn, cfg, ZONE, datetime(2026, 11, 22, 12, tzinfo=UTC))
+    both = scorecard.combine(cards, cfg.trial)
+    assert both.levels == ["Upstairs", "Downstairs"] and len(both.days) == 20
+    assert (both.effect.planned, both.effect.hold) == (5, 5)
+    assert both.effect.saved_pct == pytest.approx(100 / 30, abs=2)
+    assert cards[1].effect.saved_pct == pytest.approx(-20, abs=3)
+    text = scorecard.render(cards, cfg, ZONE)
+    assert "All levels together (Upstairs + Downstairs, the days all were on the same arm)" in text
+    entry = scorecard.to_json(cards, both)[-1]
+    assert entry["combined"] and entry["fit"] is None and len(entry["days"]) == 20
+
+
+def test_one_level_has_nothing_to_combine(conn):
+    cfg = trial_cfg()
+    house(conn, cfg, all_days())
+    cards = scorecard.build(conn, cfg, ZONE, datetime(2026, 11, 22, 12, tzinfo=UTC))
+    assert scorecard.combine(cards, cfg.trial) is None
+    assert "All levels" not in scorecard.render(cards, cfg, ZONE)
 
 
 def test_too_few_days_for_an_interval_says_so_without_a_confidence_level(conn):
