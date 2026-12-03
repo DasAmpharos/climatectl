@@ -10,7 +10,7 @@ The client is passed in, so tests use a fake and nothing here reads the API key.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 import anthropic
@@ -72,8 +72,11 @@ in the rationale: the bands are changed in the config, not by the plan.
 
 Your plan is checked in code, and every fix is logged as a correction against the plan. Aim for
 none:
-- Times are local, written YYYY-MM-DDTHH:MM, on the quarter hour, within 24 hours of now.
-- At least {min_interval} minutes between changes on a level.
+- Times are local, written YYYY-MM-DDTHH:MM, on the quarter hour, between now and plan_ends.
+  Each level's bands_in_this_plan gives the date and time every band starts and ends in this
+  plan; a change at a band's start uses that entry's from exactly.
+- At least {min_interval} minutes from one change to the next on a level. The current setpoints
+  are not a change, and a band's start is always a fine time for one.
 - Each setpoint moves at most {max_step} per change.
 - During every band in force while a change holds: heat at or above the band's heat_at_least,
   cool at or below its cool_at_most.
@@ -99,6 +102,12 @@ The levels:
 {levels}
 """
 
+RETRY = """\
+The checks found these problems with your plan:
+{issues}
+
+Reply with the whole plan again with them fixed. If you leave a setback out on purpose, say why \
+in that level's rationale."""
 
 NO_CREDENTIALS = (
     "No Anthropic credentials: set ANTHROPIC_API_KEY, or sign in once with `ant auth login`."
@@ -123,6 +132,17 @@ class Reply:
     output_tokens: int
     cache_read_tokens: int
     cache_write_tokens: int
+
+    def plus(self, other: Reply) -> Reply:
+        """This reply's tokens added to `other`'s, which keeps its plan, model and stop reason:
+        the cost of a call and its retry."""
+        return replace(
+            other,
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
+            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
+        )
 
     @property
     def cost_usd(self) -> float | None:
@@ -218,6 +238,20 @@ def request(ctx: Context, config: Config, model: str | None = None) -> dict[str,
         kwargs["betas"] = [FALLBACK_BETA]
         kwargs["fallbacks"] = "default"
     return kwargs
+
+
+def retry_request(kwargs: dict[str, Any], reply: Reply, issues: list[str]) -> dict[str, Any]:
+    """`kwargs` with the first reply and the checks' problems with it added. The reply goes in as
+    plain text with no thinking blocks, so it's valid whichever model answered."""
+    problems = "\n".join(f"- {issue}" for issue in issues)
+    return {
+        **kwargs,
+        "messages": [
+            *kwargs["messages"],
+            {"role": "assistant", "content": json.dumps(reply.raw)},
+            {"role": "user", "content": RETRY.format(issues=problems)},
+        ],
+    }
 
 
 def call(client: Client, kwargs: dict[str, Any]) -> Reply:

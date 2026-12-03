@@ -19,6 +19,7 @@ from .config import Config, Level, delta_from_c, dew_point_c, from_c
 
 FRESH = timedelta(minutes=30)  # a level with no snapshot this recent isn't planned
 HORIZON = timedelta(hours=24)
+QUARTER = timedelta(minutes=15)
 RECENT_DAYS = 7
 FEEDBACK_DAYS, FEEDBACK_ROWS, FEEDBACK_NOTE_CHARS = 28, 40, 400
 NOTES_CHARS = 4000
@@ -63,6 +64,10 @@ def build(conn: sqlite3.Connection, config: Config, now: datetime, zone: ZoneInf
                 **({"not_planned_because": state.skip} if state.skip else {}),
                 "now": current,
                 "comfort_bands": [_band(b, unit) for b in state.level.bands],
+                "bands_in_this_plan": [
+                    {"band": name, "from": _local(start, zone), "to": _local(end, zone)}
+                    for name, start, end in band_timeline(state.level, now, zone)
+                ],
                 "house_model": _model(model, unit) if model else None,
                 "recent_days": _recent(conn, device, now, zone) if device else [],
             }
@@ -70,6 +75,7 @@ def build(conn: sqlite3.Connection, config: Config, now: datetime, zone: ZoneInf
     local = now.astimezone(zone)
     payload = {
         "now": local.strftime("%Y-%m-%dT%H:%M %A"),
+        "plan_ends": _local(floor_quarter(now + HORIZON), zone),
         "unit": unit,
         "levels": levels,
         "forecast": _forecast(conn, now, unit),
@@ -77,6 +83,36 @@ def build(conn: sqlite3.Connection, config: Config, now: datetime, zone: ZoneInf
         "notes": _notes(config),
     }
     return Context(now, zone, payload, states)
+
+
+def floor_quarter(at: datetime) -> datetime:
+    base = at.replace(minute=0, second=0, microsecond=0)
+    return base + QUARTER * ((at - base) // QUARTER)
+
+
+def band_timeline(
+    level: Level, now: datetime, zone: ZoneInfo
+) -> list[tuple[str, datetime, datetime]]:
+    """The bands in force from now to the end of the plan, as (name, start, end) spans in time
+    order. Each quarter hour gets the band `level.band_at` picks, as the guardrails do, so
+    overlapping bands and bands across midnight come out the same way; consecutive quarters of
+    one band make one span. The first span starts at `now`, the last ends at the last quarter
+    hour of the horizon, and a band that starts exactly then belongs to the next plan."""
+    last = floor_quarter(now + HORIZON)
+    spans: list[tuple[str, datetime, datetime]] = []
+    at = floor_quarter(now)
+    while at < last:
+        name = level.band_at(at.astimezone(zone).time()).name
+        if spans and spans[-1][0] == name:
+            spans[-1] = (name, spans[-1][1], at + QUARTER)
+        else:
+            spans.append((name, max(at, now), at + QUARTER))
+        at += QUARTER
+    return spans
+
+
+def _local(at: datetime, zone: ZoneInfo) -> str:
+    return at.astimezone(zone).strftime("%Y-%m-%dT%H:%M")
 
 
 def _device(key: str, names: dict[str, str]) -> str | None:
