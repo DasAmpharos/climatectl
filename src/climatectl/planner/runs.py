@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS plan_run (
     created_at         TEXT NOT NULL,
     model              TEXT NOT NULL,   -- the model that answered (or was asked, on an error)
     input_json         TEXT NOT NULL,   -- what Claude was sent (the user message)
-    reply_json         TEXT,            -- the parsed reply
+    reply_json         TEXT,            -- the parsed reply (the one the plan comes from)
     plan_json          TEXT,            -- per level: changes (UTC, Celsius), skip reason, rationale
     corrections_json   TEXT,            -- every guardrail fix, by level ("" for the whole plan)
     notes_update       TEXT,
@@ -29,7 +29,9 @@ CREATE TABLE IF NOT EXISTS plan_run (
     stop_reason        TEXT,
     error              TEXT,
     applied            INTEGER NOT NULL DEFAULT 0,  -- 0 until the planner writes setpoints
-    score_json         TEXT             -- simulate.py's scores: the plan and the baselines
+    score_json         TEXT,            -- simulate.py's scores: the plan and the baselines
+    first_reply_json   TEXT,            -- the first reply, only when the checks asked for a retry
+    retry_issues_json  TEXT             -- the problems the retry was asked to fix (a JSON list)
 );
 CREATE INDEX IF NOT EXISTS plan_run_time ON plan_run (created_at);
 """
@@ -38,9 +40,10 @@ CREATE INDEX IF NOT EXISTS plan_run_time ON plan_run (created_at);
 def prepare(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(plan_run)")}
-    if "score_json" not in columns:  # tables from before scoring
-        conn.execute("ALTER TABLE plan_run ADD COLUMN score_json TEXT")
-        conn.commit()
+    for column in ("score_json", "first_reply_json", "retry_issues_json"):
+        if column not in columns:  # tables from before scoring, or before retries
+            conn.execute(f"ALTER TABLE plan_run ADD COLUMN {column} TEXT")
+            conn.commit()
 
 
 def save_score(conn: sqlite3.Connection, run_id: int, score: dict[str, Any]) -> None:
@@ -80,12 +83,15 @@ def save(
     reply: Reply | None = None,
     plan: Plan | None = None,
     error: str | None = None,
+    first_reply: Reply | None = None,
+    retry_issues: list[str] | None = None,
 ) -> int:
     cur = conn.execute(
         "INSERT INTO plan_run (created_at, model, input_json, reply_json, plan_json,"
         " corrections_json, notes_update, input_tokens, output_tokens, cache_read_tokens,"
-        " cache_write_tokens, cost_usd, stop_reason, error)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " cache_write_tokens, cost_usd, stop_reason, error, first_reply_json,"
+        " retry_issues_json)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             _stamp(now),
             reply.model if reply else model,
@@ -101,6 +107,8 @@ def save(
             reply and reply.cost_usd,
             reply and reply.stop_reason,
             error,
+            json.dumps(first_reply.raw) if first_reply else None,
+            json.dumps(retry_issues) if retry_issues else None,
         ),
     )
     conn.commit()

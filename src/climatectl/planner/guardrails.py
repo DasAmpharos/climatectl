@@ -26,6 +26,10 @@ a band that starts within the horizon, lasts at least SETBACK_MIN, and allows a 
 (or higher cool) than the band before it, while the plan's heat stays at the earlier band's
 through all of it. Such a plan holds the stricter setpoint through a setback for nothing.
 
+A fix that loses what the model meant (a dropped change, a duplicate, a missing rationale) or a
+warning is an issue: `issues` lists them for the one retry. A fix that only adjusts a value
+isn't.
+
 A level in a mode with only one setpoint plans only that one. A level the context marked as not
 planned (offline, Eco, off, changed by hand) gets no changes."""
 
@@ -38,9 +42,8 @@ from typing import Any
 
 from ..thermostat import COOL, HEAT
 from .config import Config, Level, from_c, step, to_c
-from .context import HORIZON, Context
+from .context import HORIZON, QUARTER, Context, floor_quarter
 
-QUARTER = timedelta(minutes=15)
 EPSILON = 0.01  # °C: thermostats and F/C conversions put an edge like 72F a hair either side
 ROUND_SLACK = 0.05  # of a setpoint step
 SETBACK_MIN = timedelta(hours=2)  # a looser band shorter than this isn't worth a setback
@@ -62,6 +65,7 @@ class LevelPlan:
     skipped: str | None = None
     corrections: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)  # about the plan; nothing was changed
+    dropped: list[str] = field(default_factory=list)  # changes thrown away (also corrections)
 
 
 @dataclass
@@ -104,15 +108,23 @@ def _level(out: LevelPlan, changes: list[Any], state, ctx: Context, config: Conf
     def say(text: str) -> None:
         out.corrections.append(text)
 
+    def drop(text: str) -> None:
+        say(text)
+        out.dropped.append(text)
+
     # 1. Times.
     timed: list[tuple[datetime, float | None, float | None]] = []
+    seen: set[datetime] = set()
     for c in changes:
         at = _parse_local(c.get("at"), ctx)
         if at is None:
-            say(f"dropped a change with an unreadable time {c.get('at')!r}")
+            drop(f"dropped a change with an unreadable time {c.get('at')!r}")
             continue
+        if at in seen:
+            out.dropped.append(f"two changes at {_local(at, ctx)}")
+        seen.add(at)
         if at > end:
-            say(f"dropped a change at {_local(at, ctx)}, past the 24-hour horizon")
+            drop(f"dropped a change at {_local(at, ctx)}, past the 24-hour horizon")
             continue
         timed.append((max(at, ctx.now), _num(c.get("heat")), _num(c.get("cool"))))
     timed.sort(key=lambda t: t[0])
@@ -132,15 +144,19 @@ def _level(out: LevelPlan, changes: list[Any], state, ctx: Context, config: Conf
     kept = [timed[0]]
     for t in timed[1:]:
         if kept[-1] is not current and t[0] - kept[-1][0] < limits.min_interval:
-            say(f"dropped the change at {_local(t[0], ctx)}: under {_minutes(limits.min_interval)}"
-                " after the previous one")  # fmt: skip
+            text = (f"dropped the change at {_local(t[0], ctx)}: under"
+                    f" {_minutes(limits.min_interval)} after the previous one")  # fmt: skip
+            if t[0] == kept[-1][0]:
+                say(text)  # a duplicate, already in dropped
+            else:
+                drop(text)
         else:
             kept.append(t)
 
     # Only the setpoints the mode uses count, so a heat-only level never compares cool.
     previous = (None if state.mode == COOL else state.heat_c,
                 None if state.mode == HEAT else state.cool_c)  # fmt: skip
-    last_quarter = _floor_quarter(end)
+    last_quarter = floor_quarter(end)
     for i, (at, heat_u, cool_u) in enumerate(kept):
         span_end = kept[i + 1][0] if i + 1 < len(kept) else last_quarter
         when = _local(at, ctx)
@@ -194,6 +210,25 @@ def _level(out: LevelPlan, changes: list[Any], state, ctx: Context, config: Conf
     out.warnings.extend(_unused_setbacks(out.changes, start_setpoints, state, ctx, unit, end))
 
 
+_EMPTY_RATIONALES = ("placeholder", "todo", "tbd", "na")
+MIN_RATIONALE = 15  # characters
+
+
+def issues(plan: Plan) -> list[str]:
+    """What the checks found that lost or left out what the model meant, one line per problem
+    prefixed with its level, for the retry. Levels that aren't planned have none."""
+    found = []
+    for lp in plan.levels:
+        if lp.skipped:
+            continue
+        found.extend(f"{lp.level}: {text}" for text in lp.dropped)
+        found.extend(f"{lp.level}: {text}" for text in lp.warnings)
+        words = "".join(ch for ch in lp.rationale.lower() if ch.isalnum())
+        if len(lp.rationale) < MIN_RATIONALE or words in _EMPTY_RATIONALES:
+            found.append(f"{lp.level}: the rationale is missing")
+    return found
+
+
 def _unused_setbacks(changes, start, state, ctx: Context, unit: str, end: datetime) -> list[str]:
     """A warning per looser band the plan holds the earlier band's setpoint through."""
 
@@ -206,8 +241,8 @@ def _unused_setbacks(changes, start, state, ctx: Context, unit: str, end: dateti
         return heat, cool
 
     # From the quarter before now, so a band that starts as the plan is made (21:00) is seen.
-    level, last = state.level, _floor_quarter(end)
-    samples, at = [], _floor_quarter(ctx.now) - QUARTER
+    level, last = state.level, floor_quarter(end)
+    samples, at = [], floor_quarter(ctx.now) - QUARTER
     while at < last:
         samples.append((at, level.band_at(at.astimezone(ctx.zone).time())))
         at += QUARTER
@@ -265,11 +300,6 @@ def _parse_local(text: Any, ctx: Context) -> datetime | None:
     seconds = (at - at.replace(minute=0, second=0, microsecond=0)).total_seconds()
     base = at.replace(minute=0, second=0, microsecond=0)
     return base + QUARTER * round(seconds / QUARTER.total_seconds())
-
-
-def _floor_quarter(at: datetime) -> datetime:
-    base = at.replace(minute=0, second=0, microsecond=0)
-    return base + QUARTER * ((at - base) // QUARTER)
 
 
 def _suits(change, bands, mode: str | None, unit: str) -> bool:

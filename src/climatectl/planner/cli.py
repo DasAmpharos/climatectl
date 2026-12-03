@@ -30,7 +30,13 @@ from . import claude, config, context, guardrails, runs, score_cli
 from .config import EFFORTS, from_c
 
 
-def render(plan: guardrails.Plan, reply: claude.Reply, ctx: context.Context, unit: str) -> str:
+def render(
+    plan: guardrails.Plan,
+    reply: claude.Reply,
+    ctx: context.Context,
+    unit: str,
+    retried_after: list[str] | None = None,
+) -> str:
     lines = []
     for lp in plan.levels:
         lines.append(lp.level)
@@ -47,6 +53,7 @@ def render(plan: guardrails.Plan, reply: claude.Reply, ctx: context.Context, uni
             lines.append(f"  why: {lp.rationale}")
         lines.extend(f"  correction: {text}" for text in lp.corrections)
         lines.extend(f"  warning: {text}" for text in lp.warnings)
+    lines.extend(f"retried after: {text}" for text in retried_after or [])
     lines.extend(f"correction: {text}" for text in plan.corrections)
     if plan.notes_update:
         lines.append("suggested notes (not written in a dry run):")
@@ -101,12 +108,28 @@ def plan_one(conn, client, ctx, cfg, model, now, zone) -> Outcome:
         runs.save(conn, now, model, ctx.payload, error=str(e))
         return Outcome(model, f"{model}: failed: {e}", {"model": model, "error": str(e)}, str(e))
     plan = guardrails.apply(reply.raw, ctx, cfg)
-    run_id = runs.save(conn, now, model, ctx.payload, reply, plan)
+    found = guardrails.issues(plan)
+    first = None
+    if found:  # one retry, never more
+        first = reply
+        try:
+            second = claude.call(client, claude.retry_request(kwargs, first, found))
+        except claude.PlannerError as e:
+            plan.corrections.append(f"the retry failed: {e}")
+        else:
+            plan2 = guardrails.apply(second.raw, ctx, cfg)
+            if len(guardrails.issues(plan2)) <= len(found):
+                plan, reply = plan2, first.plus(second)
+            else:  # the retry made it worse: keep the first plan
+                reply = second.plus(first)
+    run_id = runs.save(conn, now, model, ctx.payload, reply, plan, first_reply=first,
+                       retry_issues=found if first else None)  # fmt: skip
     scores = score_cli.evaluate(ctx.payload, runs.plan_dict(plan), now, zone)
     runs.save_score(conn, run_id, score_cli.to_json(scores))
     data = {"run": run_id, "model": reply.model, "plan": runs.plan_dict(plan),
-            "corrections": runs.corrections(plan)}  # fmt: skip
-    text = f"run {run_id}\n{render(plan, reply, ctx, cfg.unit)}\n"
+            "corrections": runs.corrections(plan),
+            **({"retried_after": found} if first else {})}  # fmt: skip
+    text = f"run {run_id}\n{render(plan, reply, ctx, cfg.unit, found if first else None)}\n"
     text += score_cli.render(scores, cfg.unit, zone)
     baselines = {name: _totals(s) for name, s in scores.items() if name != score_cli.PLAN}
     return Outcome(reply.model, text, data, totals=_totals(scores[score_cli.PLAN]),

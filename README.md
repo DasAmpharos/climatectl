@@ -57,7 +57,7 @@ For Nest, run the one-time authorization in the same folder before starting the 
 needs [uv](https://docs.astral.sh/uv/), and writes the refresh token into `.env`:
 
 ```bash
-uvx --from git+https://github.com/DasAmpharos/climatectl@v0.2.0 climatectl nest-auth
+uvx --from git+https://github.com/DasAmpharos/climatectl@v0.10.0 climatectl nest-auth
 ```
 
 For Nest events, also mount the Pub/Sub service account key (see the comment in
@@ -71,7 +71,7 @@ the dashboard without connecting a thermostat, from a checkout:
 ```bash
 uv run python deploy/demo_data.py data/demo.db && chmod -R a+rwX data
 docker run --rm -p 3000:3000 -v "$PWD/data:/data" -e CLIMATECTL_DB=/data/demo.db \
-  -e GF_AUTH_ANONYMOUS_ENABLED=true ghcr.io/dasampharos/climatectl-grafana:0.2.0
+  -e GF_AUTH_ANONYMOUS_ENABLED=true ghcr.io/dasampharos/climatectl-grafana:0.10.0
 ```
 
 Then open http://localhost:3000. The dashboard's JSON is
@@ -107,7 +107,7 @@ package = false
 
 [tool.uv.sources]
 # Pin a tag or commit so updates to the shared code only reach you when you choose.
-climatectl = { git = "https://github.com/DasAmpharos/climatectl", tag = "v0.2.0" }
+climatectl = { git = "https://github.com/DasAmpharos/climatectl", tag = "v0.10.0" }
 # Or, while working on the shared code next to it:
 # climatectl = { path = "../climatectl", editable = true }
 ```
@@ -325,13 +325,13 @@ are merged to `main`:
 
 ```bash
 git switch main && git pull
-git tag -a v0.2.0 -m "v0.2.0"   # semver: bump the minor for features, the patch for fixes
-git push origin v0.2.0
+git tag -a v0.10.0 -m "v0.10.0"   # semver: bump the minor for features, the patch for fixes
+git push origin v0.10.0
 ```
 
 The tag also publishes both Docker images (`.github/workflows/release.yml`). Docker users
-move to it with `CLIMATECTL_VERSION`, and config repos by changing `tag = "v0.2.0"` and
+move to it with `CLIMATECTL_VERSION`, and config repos by changing `tag = "v0.10.0"` and
 running `uv lock`. Update the default `CLIMATECTL_VERSION` in `deploy/compose.yaml` and the
 version in this README's examples in the release's pull request.
 `climatectl --version` shows what is installed. Between tags, builds get a development
-version such as `0.2.1.dev2+g1a2b3c4`.
+version such as `0.10.1.dev2+g1a2b3c4`.

@@ -303,6 +303,7 @@ def test_context_payload(conn, tmp_path):
     ctx = context.build(conn, c, NOW, ZONE)
     p = ctx.payload
     assert p["now"] == "2026-11-13T12:00 Friday"
+    assert p["plan_ends"] == "2026-11-14T12:00"
     (up,) = p["levels"]
     assert up["level"] == "Upstairs" and up["planned"] is True
     assert up["now"]["temp"] == 66.0 and up["now"]["heat_setpoint"] == 64.0
@@ -311,6 +312,11 @@ def test_context_payload(conn, tmp_path):
         "name": "sleep", "from": "22:00", "to": "07:00",
         "heat_at_least": 62.0, "cool_at_most": 69.0,
     }  # fmt: skip
+    assert up["bands_in_this_plan"] == [
+        {"band": "day", "from": "2026-11-13T12:00", "to": "2026-11-13T22:00"},
+        {"band": "sleep", "from": "2026-11-13T22:00", "to": "2026-11-14T07:00"},
+        {"band": "day", "from": "2026-11-14T07:00", "to": "2026-11-14T12:00"},
+    ]
     assert len(p["forecast"]) == 26  # from an hour ago to 24 hours ahead
     assert p["forecast"][0]["temp"] == 50.0
     assert [r["note"] for r in p["feedback"]] == ["warm at bedtime"]
@@ -319,6 +325,44 @@ def test_context_payload(conn, tmp_path):
     text = json.dumps(p)
     for leak in ('"up"', "down", "latitude", "longitude"):
         assert leak not in text  # no device ids, no location
+
+
+def test_bands_in_this_plan_have_dates_and_follow_the_bands_the_guardrails_use():
+    # At 21:00 (planned a moment after): day until the night band, which ends tomorrow morning,
+    # the short nap inside the day, and the day until the plan ends at 21:00 tomorrow.
+    level = cfg(levels=NIGHT).levels[0]
+    now = local(13, 21) + timedelta(seconds=2)
+    timeline = context.band_timeline(level, now, ZONE)
+    assert [(n, a.astimezone(ZONE).strftime("%d %H:%M"), b.astimezone(ZONE).strftime("%d %H:%M"))
+            for n, a, b in timeline] == [
+        ("day", "13 21:00", "13 22:30"),
+        ("night", "13 22:30", "14 06:30"),
+        ("day", "14 06:30", "14 14:00"),
+        ("nap", "14 14:00", "14 15:00"),
+        ("day", "14 15:00", "14 21:00"),
+    ]  # fmt: skip
+    assert timeline[0][1] == now  # the first span starts at now, not the quarter before
+
+
+def test_a_band_starting_at_now_begins_at_now_and_one_starting_as_the_plan_ends_is_left_out():
+    level = cfg().levels[0]  # sleep 22:00 to 07:00
+    now = local(13, 22) + timedelta(seconds=2)
+    timeline = context.band_timeline(level, now, ZONE)
+    assert timeline == [("sleep", now, local(14, 7)), ("day", local(14, 7), local(14, 22))]
+    # No second sleep span for the band that starts at 22:00 tomorrow: the next plan has it.
+
+
+def test_the_payload_lists_each_levels_dated_bands(conn):
+    now = local(13, 21)
+    snapshot(conn, now - timedelta(minutes=10), 20.0)
+    ctx = context.build(conn, cfg(levels=NIGHT), now, ZONE)
+    assert ctx.payload["plan_ends"] == "2026-11-14T21:00"
+    (up,) = ctx.payload["levels"]
+    assert up["bands_in_this_plan"][:2] == [
+        {"band": "day", "from": "2026-11-13T21:00", "to": "2026-11-13T22:30"},
+        {"band": "night", "from": "2026-11-13T22:30", "to": "2026-11-14T06:30"},
+    ]
+    assert up["bands_in_this_plan"][-1]["to"] == "2026-11-14T21:00"
 
 
 @pytest.mark.parametrize(
@@ -421,9 +465,10 @@ NIGHT = {"Upstairs": {"bands": [
 ]}}  # fmt: skip
 
 
-def plan_of(c, ctx, *changes):
+def plan_of(c, ctx, *changes, rationale=""):
     moves = [{"at": at, "heat": h, "cool": cl} for at, h, cl in changes]
-    return guardrails.apply({"levels": [{"level": "Upstairs", "rationale": "", "changes": moves}],
+    return guardrails.apply({"levels": [{"level": "Upstairs", "rationale": rationale,
+                                         "changes": moves}],
                              "notes_update": ""}, ctx, c)  # fmt: skip
 
 
@@ -447,6 +492,68 @@ def test_a_plan_that_skips_a_setback_gets_a_warning_and_no_change():
     ]
     both = plan_of(c, ctx, ("2026-11-13T22:30", 60, 76), ("2026-11-14T06:00", 64, 71))
     assert both.levels[0].warnings == [] and "warnings" not in runs.plan_dict(both)[0]
+
+
+def test_issues_name_what_the_checks_found_lost():
+    c = cfg(levels=NIGHT)
+    ctx = ctx_for(c, heat_f=64, cool_f=71, now=local(13, 21) + timedelta(seconds=2))
+    why = "Set back overnight, then recover."
+    # Downstairs on 2026-12-01: the setback was dated a day late (past the horizon).
+    late = plan_of(c, ctx, ("2026-11-14T22:30", 60, 76), ("2026-11-14T06:30", 64, 71),
+                   rationale=why)  # fmt: skip
+    assert guardrails.issues(late) == [
+        "Upstairs: dropped a change at Sat 22:30, past the 24-hour horizon",
+        "Upstairs: no setback in the night band (22:30-06:30): heat stays at 64.0F though the"
+        " band allows 60.0F, and cool stays at 71.0F though the band allows 76.0F",
+    ]
+    # Downstairs on 2026-11-27: the setback was left out ("60/76 follow in the next entry").
+    left_out = plan_of(c, ctx, ("2026-11-14T05:45", 64, 71), rationale=why)
+    assert guardrails.issues(left_out) == [
+        "Upstairs: no setback in the night band (22:30-06:30): heat stays at 64.0F though the"
+        " band allows 60.0F, and cool stays at 71.0F though the band allows 76.0F"
+    ]
+    # Downstairs on 2026-11-25: two identical 05:45 entries and the rationale "placeholder".
+    twice = plan_of(c, ctx, ("2026-11-14T05:45", 64, 71), ("2026-11-14T05:45", 64, 71),
+                    rationale="placeholder")  # fmt: skip
+    found = guardrails.issues(twice)
+    assert found[0] == "Upstairs: two changes at Sat 05:45"
+    assert found[-1] == "Upstairs: the rationale is missing" and len(found) == 3
+    # An unreadable time and a time under min_interval after the last are dropped too.
+    odd = plan_of(
+        c,
+        ctx,
+        ("soon", 60, 76),
+        ("2026-11-13T22:30", 60, 76),
+        ("2026-11-13T22:45", 60, 76),
+        ("2026-11-14T06:30", 64, 71),
+        rationale=why,
+    )
+    assert guardrails.issues(odd) == [
+        "Upstairs: dropped a change with an unreadable time 'soon'",
+        "Upstairs: dropped the change at Fri 22:45: under 60 min after the previous one",
+    ]
+
+
+@pytest.mark.parametrize("rationale", ["", "short", "TBD", "Placeholder.", "N/A", " todo "])
+def test_a_missing_rationale_is_an_issue(rationale):
+    c = day_only()
+    plan = plan_of(c, ctx_for(c), rationale=rationale)
+    assert guardrails.issues(plan) == ["Upstairs: the rationale is missing"]
+
+
+def test_good_and_skipped_plans_have_no_issues():
+    c = cfg(levels=NIGHT)
+    ctx = ctx_for(c, heat_f=64, cool_f=71, now=local(13, 21) + timedelta(seconds=2))
+    good = plan_of(c, ctx, ("2026-11-13T22:30", 60, 76), ("2026-11-14T06:30", 64, 71),
+                   rationale="Set back overnight, then recover.")  # fmt: skip
+    assert guardrails.issues(good) == []
+    # A fix that only adjusts a value (heat 58 raised to the night band's 60) loses no intent.
+    adjusted = plan_of(c, ctx, ("2026-11-13T22:30", 58, 76), ("2026-11-14T06:30", 64, 71),
+                       rationale="Set back overnight, then recover.")  # fmt: skip
+    assert adjusted.levels[0].corrections and guardrails.issues(adjusted) == []
+    off = ctx_for(c, skip="Eco is on", now=ctx.now)
+    skipped = plan_of(c, off, ("soon", 60, 76), rationale="")
+    assert skipped.levels[0].dropped == [] and guardrails.issues(skipped) == []
 
 
 def test_a_band_starting_as_the_plan_is_made_is_checked_too():
@@ -610,6 +717,9 @@ def test_request_shape():
     system = kwargs["system"][0]["text"]
     assert "Never below 55F or above 86F, and cool at least 3F above heat." in system
     assert "- Upstairs: Bedroom." in system
+    assert "between now and plan_ends" in system and "bands_in_this_plan" in system
+    assert "At least 60 minutes from one change to the next" in system
+    assert "a band's start is always a fine time for one" in system
 
 
 def fake_client(messages):
@@ -618,6 +728,9 @@ def fake_client(messages):
 
 
 class FakeMessages:
+    """Answers every call with `response`, or with a list's items in order (an exception in the
+    list is raised)."""
+
     def __init__(self, response=None, error=None):
         self.response, self.error, self.calls = response, error, []
 
@@ -625,6 +738,11 @@ class FakeMessages:
         self.calls.append(kwargs)
         if self.error:
             raise self.error
+        if isinstance(self.response, list):
+            item = self.response[len(self.calls) - 1]
+            if isinstance(item, Exception):
+                raise item
+            return item
         return self.response
 
 
@@ -684,6 +802,19 @@ def house_dir(tmp_path, monkeypatch, conn):
     snapshot(conn, now - timedelta(minutes=5), 19.0)
     conn.commit()
     return tmp_path
+
+
+GOOD_REPLY = json.dumps({
+    "levels": [{"level": "Upstairs", "rationale": "Hold the day band all day.", "changes": []}],
+    "notes_update": "",
+})  # fmt: skip
+
+
+def quiet_house(house_dir):
+    """One level with one band: nothing for the checks to find except a missing rationale."""
+    (house_dir / "planner.yaml").write_text(
+        "levels:\n  Upstairs:\n    bands:\n      - {name: day, heat: 64, cool: 72}\n"
+    )
 
 
 def test_input_only_needs_no_key_and_sends_nothing(house_dir, capsys, monkeypatch):
@@ -756,12 +887,14 @@ def test_several_models_plan_from_the_same_input(house_dir, capsys, monkeypatch,
     with (house_dir / ".env").open("a") as env:
         env.write("ANTHROPIC_API_KEY=sk-test-not-real\n")
 
+    quiet_house(house_dir)  # no setback to warn about, so no retry whatever the hour
+
     class ByModel(FakeMessages):
         def create(self, **kwargs):
             self.calls.append(kwargs)
             if kwargs["model"] == "claude-sonnet-5-5":
                 return response(stop="refusal", model=kwargs["model"])
-            return response(model=kwargs["model"])
+            return response(text=GOOD_REPLY, model=kwargs["model"])
 
     fake = ByModel()
     monkeypatch.setattr(anthropic, "Anthropic", lambda api_key: fake_client(fake))
@@ -787,3 +920,117 @@ def test_json_lists_every_model(house_dir, capsys, monkeypatch):
     cli.main(["--json", "--model", "claude-haiku-5-5", "--model", "claude-opus-5-5"])
     data = json.loads(capsys.readouterr().out)
     assert [d["run"] for d in data] == [1, 2] and all("plan" in d for d in data)
+
+
+# --- the retry ---
+
+BAD_REPLY = json.dumps({
+    "levels": [{"level": "Upstairs", "rationale": "placeholder", "changes": []}],
+    "notes_update": "",
+})  # fmt: skip
+WORSE_REPLY = json.dumps({
+    "levels": [{"level": "Upstairs", "rationale": "tbd",
+                "changes": [{"at": "soon", "heat": 64, "cool": 72}]}],
+    "notes_update": "",
+})  # fmt: skip
+RETRY_ISSUE = "Upstairs: the rationale is missing"
+
+
+def plan_with(house_dir, monkeypatch, *responses):
+    """Runs `climatectl plan` on a quiet house with these replies; returns the fake client's
+    messages endpoint."""
+    with (house_dir / ".env").open("a") as env:
+        env.write("ANTHROPIC_API_KEY=sk-test-not-real\n")
+    quiet_house(house_dir)
+    fake = FakeMessages(list(responses))
+    monkeypatch.setattr(anthropic, "Anthropic", lambda api_key: fake_client(fake))
+    cli.main([])
+    return fake
+
+
+def stored(conn):
+    columns = ("plan_json", "reply_json", "first_reply_json", "retry_issues_json",
+               "input_tokens", "output_tokens", "cost_usd", "error")  # fmt: skip
+    row = conn.execute(f"SELECT {', '.join(columns)} FROM plan_run").fetchone()
+    return dict(zip(columns, row, strict=True))
+
+
+def test_a_plan_with_problems_is_retried_once(house_dir, capsys, monkeypatch, conn):
+    fake = plan_with(house_dir, monkeypatch, response(text=BAD_REPLY), response(text=GOOD_REPLY))
+    first, second = fake.calls
+    assert len(first["messages"]) == 1
+    assert second["messages"][0] == first["messages"][0]
+    assistant, user = second["messages"][1:]
+    assert assistant == {"role": "assistant", "content": BAD_REPLY}  # text only, no thinking
+    assert user["role"] == "user" and user["content"].startswith(
+        "The checks found these problems with your plan:\n- " + RETRY_ISSUE
+    )
+    assert "say why in that level's rationale." in user["content"]
+    assert {k: v for k, v in second.items() if k != "messages"} == {
+        k: v for k, v in first.items() if k != "messages"
+    }
+    row = stored(conn)
+    assert json.loads(row["plan_json"])[0]["rationale"] == "Hold the day band all day."
+    assert json.loads(row["reply_json"]) == json.loads(GOOD_REPLY)
+    assert json.loads(row["first_reply_json"]) == json.loads(BAD_REPLY)
+    assert json.loads(row["retry_issues_json"]) == [RETRY_ISSUE]
+    assert (row["input_tokens"], row["output_tokens"]) == (6000, 1800)  # both calls
+    assert row["cost_usd"] == pytest.approx(2 * (3000 * 4 + 2000 * 0.20 + 900 * 20) / 1e6)
+    assert f"retried after: {RETRY_ISSUE}" in capsys.readouterr().out
+
+
+def test_a_good_plan_is_not_retried(house_dir, capsys, monkeypatch, conn):
+    fake = plan_with(house_dir, monkeypatch, response(text=GOOD_REPLY))
+    assert len(fake.calls) == 1
+    row = stored(conn)
+    assert row["first_reply_json"] is None and row["retry_issues_json"] is None
+    assert row["input_tokens"] == 3000
+    assert "retried after" not in capsys.readouterr().out
+
+
+def test_a_retry_that_fails_keeps_the_first_plan(house_dir, capsys, monkeypatch, conn):
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    fake = plan_with(house_dir, monkeypatch, response(text=BAD_REPLY),
+                     anthropic.APIConnectionError(request=request))  # fmt: skip
+    assert len(fake.calls) == 2
+    row = stored(conn)
+    assert row["error"] is None
+    assert json.loads(row["plan_json"])[0]["rationale"] == "placeholder"
+    assert json.loads(row["retry_issues_json"]) == [RETRY_ISSUE]
+    assert json.loads(row["first_reply_json"]) == json.loads(BAD_REPLY)
+    assert (row["input_tokens"], row["output_tokens"]) == (3000, 900)
+    out = capsys.readouterr().out
+    assert "correction: the retry failed: Claude API error (APIConnectionError)" in out
+    assert json.loads(conn.execute("SELECT corrections_json FROM plan_run").fetchone()[0]) == {
+        "": ["the retry failed: Claude API error (APIConnectionError)"]
+    }
+
+
+def test_a_worse_retry_is_not_kept_and_there_is_only_one(house_dir, capsys, monkeypatch, conn):
+    fake = plan_with(house_dir, monkeypatch, response(text=BAD_REPLY),
+                     response(text=WORSE_REPLY), response(text=GOOD_REPLY))  # fmt: skip
+    assert len(fake.calls) == 2  # the third reply is never asked for
+    row = stored(conn)
+    assert json.loads(row["plan_json"])[0]["rationale"] == "placeholder"
+    assert json.loads(row["reply_json"]) == json.loads(BAD_REPLY)
+    assert (row["input_tokens"], row["output_tokens"]) == (6000, 1800)  # both are paid for
+    assert f"retried after: {RETRY_ISSUE}" in capsys.readouterr().out
+
+
+def test_json_output_says_what_the_retry_was_for(house_dir, capsys, monkeypatch):
+    with (house_dir / ".env").open("a") as env:
+        env.write("ANTHROPIC_API_KEY=sk-test-not-real\n")
+    quiet_house(house_dir)
+    fake = FakeMessages([response(text=BAD_REPLY), response(text=GOOD_REPLY)])
+    monkeypatch.setattr(anthropic, "Anthropic", lambda api_key: fake_client(fake))
+    cli.main(["--json"])
+    (data,) = json.loads(capsys.readouterr().out)
+    assert data["retried_after"] == [RETRY_ISSUE]
+
+
+def test_old_tables_gain_the_retry_columns(tmp_path):
+    conn = store.connect(tmp_path / "old.db", ZONE)
+    conn.execute("CREATE TABLE plan_run (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL)")
+    runs.prepare(conn)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(plan_run)")}
+    assert {"score_json", "first_reply_json", "retry_issues_json"} <= columns
